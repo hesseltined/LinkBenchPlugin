@@ -4,9 +4,9 @@
  *
  * Purpose: Counts, filters, one-batch check, ignore, search, and one-URL replace.
  * Created: 2026-11-30
- * Modified: 2026-11-30
+ * Modified: 2026-12-01
  * Author: Doug Hesseltine
- * Version: 1.9.4
+ * Version: 1.11.0
  *
  * @package Link_Bench
  */
@@ -160,7 +160,23 @@ function link_bench_filter_url( $view, $codes = array() ) {
 	if ( $codes ) {
 		$args['codes'] = implode( ',', $codes );
 	}
+	$search = link_bench_request_search();
+	if ( '' !== $search && ! in_array( $view, array( 'settings', 'help' ), true ) ) {
+		$args['q'] = $search;
+	}
 	return add_query_arg( $args, admin_url( 'tools.php' ) );
+}
+
+/**
+ * Search text for the link list.
+ *
+ * @return string
+ */
+function link_bench_request_search() {
+	if ( ! isset( $_GET['q'] ) ) {
+		return '';
+	}
+	return mb_substr( sanitize_text_field( wp_unslash( $_GET['q'] ) ), 0, 200 );
 }
 
 /**
@@ -203,6 +219,13 @@ function link_bench_mark( $status ) {
 			'icon'  => 'dashicons-warning',
 			'class' => 'link-bench-inconclusive',
 			'label' => __( 'Inconclusive', 'link-bench' ),
+		);
+	}
+	if ( 'redirect' === $status ) {
+		return array(
+			'icon'  => 'dashicons-randomize',
+			'class' => 'link-bench-redirect',
+			'label' => __( 'Moved', 'link-bench' ),
 		);
 	}
 	if ( 'ignored' === $status ) {
@@ -300,6 +323,51 @@ function link_bench_handle_post() {
 		exit;
 	}
 
+	if ( isset( $_POST['link_bench_recheck'] ) ) {
+		$id = isset( $_POST['link_id'] ) ? (int) $_POST['link_id'] : 0;
+		check_admin_referer( 'link_bench_recheck_' . $id );
+		$row = link_bench_get_link( $id );
+		if ( ! $row ) {
+			link_bench_flash( __( 'That row is gone.', 'link-bench' ), 'error' );
+		} elseif ( link_bench_host_skipped( (string) wp_parse_url( $row->url, PHP_URL_HOST ) ) ) {
+			link_bench_flash( __( 'That host is skipped. It stays out of the report.', 'link-bench' ), 'updated' );
+		} else {
+			$result = link_bench_classify( $row->url );
+			link_bench_save_result( $id, $result['status'], $result['code'], $result['detail'], $result['final'] );
+			$note = $result['detail'];
+			if ( 'redirect' === $result['status'] && '' !== $result['final'] ) {
+				$note .= ' ' . $result['final'];
+			}
+			link_bench_flash( $note, 'broken' === $result['status'] ? 'error' : 'updated' );
+		}
+		wp_safe_redirect( link_bench_filter_url( $view, $codes ) );
+		exit;
+	}
+
+	if ( isset( $_POST['link_bench_settings'] ) ) {
+		check_admin_referer( 'link_bench_settings' );
+		$hosts = link_bench_clean_hosts( isset( $_POST['skip_hosts'] ) ? wp_unslash( $_POST['skip_hosts'] ) : '' );
+		$days  = isset( $_POST['log_days'] ) ? max( 0, (int) $_POST['log_days'] ) : 0;
+		$max   = isset( $_POST['log_max'] ) ? max( 0, (int) $_POST['log_max'] ) : 0;
+		update_option( 'link_bench_skip_hosts', $hosts, false );
+		update_option( 'link_bench_log_days', $days, false );
+		update_option( 'link_bench_log_max', $max, false );
+		$dropped = link_bench_drop_skipped();
+		$purged  = link_bench_purge_log();
+		link_bench_flash(
+			sprintf(
+				/* translators: 1: skipped hosts, 2: URLs removed, 3: log rows removed */
+				__( 'Saved. %1$d skipped host(s). Removed %2$d queued URL(s). Purged %3$d log row(s).', 'link-bench' ),
+				count( $hosts ),
+				(int) $dropped,
+				(int) $purged
+			),
+			'updated'
+		);
+		wp_safe_redirect( link_bench_filter_url( 'settings' ) );
+		exit;
+	}
+
 	if ( isset( $_POST['link_bench_check'] ) ) {
 		check_admin_referer( 'link_bench_check' );
 		$sync    = link_bench_discover();
@@ -335,7 +403,8 @@ function link_bench_render_admin() {
 	$help    = ( 'help' === $view );
 	$settings = ( 'settings' === $view );
 	$paged   = isset( $_GET['paged'] ) ? max( 1, (int) $_GET['paged'] ) : 1;
-	$list    = ( $help || $settings ) ? array( 'rows' => array(), 'total' => 0, 'view' => $view ) : link_bench_list( $view, $paged, 40, $codes );
+	$search  = link_bench_request_search();
+	$list    = ( $help || $settings ) ? array( 'rows' => array(), 'total' => 0, 'view' => $view ) : link_bench_list( $view, $paged, 40, $codes, $search );
 	$view   = $list['view'];
 	$ids    = array();
 	foreach ( $list['rows'] as $row ) {
@@ -348,12 +417,12 @@ function link_bench_render_admin() {
 	echo '<header class="lb-hero">';
 	echo '<img class="lb-logo" src="' . esc_url( $logo ) . '" alt="">';
 	echo '<div><h1><span>Link</span> Bench</h1>';
-	echo '<p>' . esc_html__( 'Published posts, pages, and menus. Preview tries a replacement. Replace writes that one address into the posts on that card.', 'link-bench' ) . '</p>';
+	echo '<p>' . esc_html__( 'Published posts, pages, images in that content, and the menu items a visitor sees. Preview tries a replacement. Replace writes that one address into the posts on that card.', 'link-bench' ) . '</p>';
 	echo '</div></header>';
 	link_bench_show_flash();
 	settings_errors( 'link_bench' );
 	link_bench_render_stats( $counts, $view );
-	if ( in_array( $view, array( 'attention', 'broken', 'inconclusive' ), true ) ) {
+	if ( in_array( $view, array( 'attention', 'broken', 'redirect', 'inconclusive' ), true ) ) {
 		link_bench_render_code_filters( $view, $codes );
 	}
 	echo '<div class="lb-toolbar">';
@@ -361,9 +430,27 @@ function link_bench_render_admin() {
 	wp_nonce_field( 'link_bench_check' );
 	submit_button( __( 'Check now', 'link-bench' ), 'primary', 'link_bench_check', false );
 	echo '</form>';
-	echo '<p class="lb-note">' . esc_html__( 'A red card is gone or silent. An amber card blocked the checker. Check now requests 15 URLs. Drag Send to Link Bench to the bookmark bar, then click it on the page you want.', 'link-bench' ) . ' ';
+	if ( $help || $settings ) {
+		echo '<p class="lb-note">' . esc_html__( 'A red card is gone or silent. A slate card redirected somewhere else. An amber card blocked the checker. Check now requests 15 URLs.', 'link-bench' ) . '</p>';
+		echo '</div>';
+	} else {
+	echo '<form method="get" class="lb-find">';
+	echo '<input type="hidden" name="page" value="link-bench">';
+	echo '<input type="hidden" name="status" value="' . esc_attr( $view ) . '">';
+	if ( $codes ) {
+		echo '<input type="hidden" name="codes" value="' . esc_attr( implode( ',', $codes ) ) . '">';
+	}
+	echo '<label class="screen-reader-text" for="link-bench-q">' . esc_html__( 'Search URLs', 'link-bench' ) . '</label>';
+	echo '<input id="link-bench-q" type="search" name="q" value="' . esc_attr( $search ) . '" placeholder="' . esc_attr__( 'Search URLs', 'link-bench' ) . '">';
+	submit_button( __( 'Search', 'link-bench' ), 'secondary', '', false );
+	if ( '' !== $search ) {
+		echo ' <a href="' . esc_url( add_query_arg( array( 'page' => 'link-bench', 'status' => $view ), admin_url( 'tools.php' ) ) ) . '">' . esc_html__( 'Clear search', 'link-bench' ) . '</a>';
+	}
+	echo '</form>';
+	echo '<p class="lb-note">' . esc_html__( 'A red card is gone or silent. A slate card redirected somewhere else. An amber card blocked the checker. Check now requests 15 URLs. Drag Send to Link Bench to the bookmark bar, then click it on the page you want.', 'link-bench' ) . ' ';
 	echo '<a href="' . esc_attr( link_bench_bookmarklet() ) . '">' . esc_html__( 'Send to Link Bench', 'link-bench' ) . '</a></p>';
 	echo '</div>';
+	}
 
 	if ( 'settings' === $view ) {
 		link_bench_render_settings();
@@ -377,7 +464,9 @@ function link_bench_render_admin() {
 		return;
 	}
 
-	if ( $codes && ! $list['total'] ) {
+	if ( '' !== $search && ! $list['total'] ) {
+		echo '<p>' . esc_html__( 'Nothing in this list matches that search.', 'link-bench' ) . '</p>';
+	} elseif ( $codes && ! $list['total'] ) {
 		echo '<p>' . esc_html__( 'No links for the codes you picked.', 'link-bench' ) . '</p>';
 	} elseif ( 'attention' === $view && ! $list['total'] ) {
 		echo '<p>' . esc_html__( 'No broken or blocked links.', 'link-bench' ) . '</p>';
@@ -413,7 +502,9 @@ function link_bench_render_guide() {
 	echo '<p>' . esc_html__( 'Needs a look has a Filter row under the counts. Each box is a code the checker got back. The number under the code is how many links returned it. The fullest box is on the left. The rest step down toward the right.', 'link-bench' ) . '</p>';
 	echo '<p>' . esc_html__( 'A grey box is off. Click it and it lights up. The list then shows only the lit codes. Click a lit box to turn it off. Several boxes can be lit at once.', 'link-bench' ) . '</p>';
 	echo '<p>' . esc_html__( 'Clear sits at the right, in line with Help. It turns every box off and shows the full list again.', 'link-bench' ) . '</p>';
-	echo '<p>' . esc_html__( 'Settings, just left of Help, holds the log. Each replacement stores the old URL and the new one. Ignores, un-ignores, and checks are there too, including failures. Filter by action, result, or a piece of a URL. The counts above the list follow that filter.', 'link-bench' ) . '</p>';
+	echo '<p>' . esc_html__( 'Settings, just left of Help, holds the log. Each replacement stores the old URL and the new one. Ignores, un-ignores, and checks are there too, including failures. Filter by action, result, or a piece of a URL. The counts above the list follow that filter. Search on the link list looks through the stored address, the check note, and the page a redirect landed on, so you do not have to page.', 'link-bench' ) . '</p>';
+	echo '<p>' . esc_html__( 'Recheck asks for that one address again and updates the card. A slate Moved card means the address answered, then sent the checker to a different page. Images in published posts are checked too. A missing image is a red card labeled Missing image.', 'link-bench' ) . '</p>';
+	echo '<p>' . esc_html__( 'Skip a host on Settings to stop those addresses from being checked or mailed. The log purge runs on the hourly check, and when you save Settings. Leave a box at 0 to keep that limit off.', 'link-bench' ) . '</p>';
 	echo '<p>' . esc_html__( 'When the codes do not fit, More sits on the right edge of that row. Scroll the row sideways. More means codes are still off the screen. After you scroll, the same hint can show on the left.', 'link-bench' ) . '</p>';
 	echo '<p>' . esc_html__( 'A box labeled None is not an HTTP code. The host never answered, or the address kept redirecting in a circle.', 'link-bench' ) . '</p>';
 	echo '<h3>' . esc_html__( 'Why a host blocks the checker', 'link-bench' ) . '</h3>';
@@ -448,7 +539,8 @@ function link_bench_render_guide() {
 	echo '<tr><td>403</td><td>' . esc_html__( 'Amber', 'link-bench' ) . '</td><td>' . esc_html__( 'The page is there. This request was refused.', 'link-bench' ) . '</td></tr>';
 	echo '<tr><td>429</td><td>' . esc_html__( 'Amber', 'link-bench' ) . '</td><td>' . esc_html__( 'Too many requests. The page may be fine a minute later.', 'link-bench' ) . '</td></tr>';
 	echo '<tr><td>' . esc_html__( '200 that is a challenge', 'link-bench' ) . '</td><td>' . esc_html__( 'Amber', 'link-bench' ) . '</td><td>' . esc_html__( 'A bot wall, often Cloudflare. The body is a challenge, not the article.', 'link-bench' ) . '</td></tr>';
-	echo '<tr><td>404</td><td>' . esc_html__( 'Red', 'link-bench' ) . '</td><td>' . esc_html__( 'The server has no page at that address.', 'link-bench' ) . '</td></tr>';
+	echo '<tr><td>' . esc_html__( '200 after a hop', 'link-bench' ) . '</td><td>' . esc_html__( 'Slate', 'link-bench' ) . '</td><td>' . esc_html__( 'The stored address redirected to a different page. The card shows where it landed.', 'link-bench' ) . '</td></tr>';
+	echo '<tr><td>404</td><td>' . esc_html__( 'Red', 'link-bench' ) . '</td><td>' . esc_html__( 'The server has no page at that address. A missing image uses the same code.', 'link-bench' ) . '</td></tr>';
 	echo '<tr><td>410</td><td>' . esc_html__( 'Red', 'link-bench' ) . '</td><td>' . esc_html__( 'The page was removed on purpose.', 'link-bench' ) . '</td></tr>';
 	echo '<tr><td>' . esc_html__( 'Redirect loop', 'link-bench' ) . '</td><td>' . esc_html__( 'Red', 'link-bench' ) . '</td><td>' . esc_html__( 'The address keeps sending the checker back to a URL it already tried.', 'link-bench' ) . '</td></tr>';
 	echo '<tr><td>' . esc_html__( 'No answer, or 5xx twice', 'link-bench' ) . '</td><td>' . esc_html__( 'Red', 'link-bench' ) . '</td><td>' . esc_html__( 'The host never answered, or it failed a second time. DNS failures land here too.', 'link-bench' ) . '</td></tr>';
@@ -463,7 +555,7 @@ function link_bench_render_guide() {
  */
 function link_bench_log_request() {
 	$actions  = array( 'replace', 'ignore', 'unignore', 'check' );
-	$outcomes = array( 'ok', 'error', 'blocked' );
+	$outcomes = array( 'ok', 'error', 'blocked', 'moved' );
 	$action   = isset( $_GET['log_action'] ) ? sanitize_key( wp_unslash( $_GET['log_action'] ) ) : '';
 	$outcome  = isset( $_GET['log_result'] ) ? sanitize_key( wp_unslash( $_GET['log_result'] ) ) : '';
 	$q        = isset( $_GET['log_q'] ) ? sanitize_text_field( wp_unslash( $_GET['log_q'] ) ) : '';
@@ -537,11 +629,31 @@ function link_bench_render_settings() {
 		'check:ok'        => __( 'Checked OK', 'link-bench' ),
 		'check:blocked'   => __( 'Checked, blocked', 'link-bench' ),
 		'check:error'     => __( 'Checked, failed', 'link-bench' ),
+		'check:moved'     => __( 'Checked, moved', 'link-bench' ),
 	);
 
 	echo '<section class="lb-guide lb-settings">';
 	echo '<h2>' . esc_html__( 'Settings', 'link-bench' ) . '</h2>';
-	echo '<p>' . esc_html__( 'Adjustments will go here. The log below records each replacement, ignore, un-ignore, and check from this version on. Earlier edits are not listed.', 'link-bench' ) . '</p>';
+	$log_count = (int) $wpdb->get_var( "SELECT COUNT(*) FROM $table" );
+	$days      = max( 0, (int) get_option( 'link_bench_log_days', 0 ) );
+	$max_rows  = max( 0, (int) get_option( 'link_bench_log_max', 0 ) );
+	echo '<p>' . esc_html__( 'The log below records each replacement, ignore, un-ignore, and check from this version on. Earlier edits are not listed.', 'link-bench' ) . '</p>';
+	echo '<form method="post" action="' . esc_url( link_bench_filter_url( 'settings' ) ) . '" class="lb-settings-form">';
+	wp_nonce_field( 'link_bench_settings' );
+	echo '<label>' . esc_html__( 'Skip these hosts', 'link-bench' ) . '<br>';
+	echo '<textarea name="skip_hosts" rows="5" cols="50">' . esc_textarea( implode( "\n", link_bench_skip_hosts() ) ) . '</textarea></label>';
+	echo '<p class="description">' . esc_html__( 'One host per line. www and subdomains of that host are skipped too. Those URLs leave the queue and are not mailed.', 'link-bench' ) . '</p>';
+	echo '<label>' . esc_html__( 'Drop log rows older than this many days', 'link-bench' ) . ' ';
+	echo '<input type="number" name="log_days" min="0" step="1" value="' . (int) $days . '"></label>';
+	echo '<label>' . esc_html__( 'Keep at most this many log rows', 'link-bench' ) . ' ';
+	echo '<input type="number" name="log_max" min="0" step="1" value="' . (int) $max_rows . '"></label>';
+	echo '<p class="description">' . sprintf(
+		/* translators: %d: current log rows */
+		esc_html__( 'The log has %d rows. 0 turns that limit off. Saving applies both limits now. The hourly check applies them again.', 'link-bench' ),
+		$log_count
+	) . '</p>';
+	submit_button( __( 'Save settings', 'link-bench' ), 'secondary', 'link_bench_settings', false );
+	echo '</form>';
 	echo '<form method="post" action="' . esc_url( link_bench_filter_url( 'settings' ) ) . '" style="margin:0 0 14px">';
 	wp_nonce_field( 'link_bench_mail' );
 	submit_button( __( 'Email report now', 'link-bench' ), 'primary', 'link_bench_mail', false );
@@ -576,6 +688,7 @@ function link_bench_render_settings() {
 		'ok'      => __( 'OK', 'link-bench' ),
 		'error'   => __( 'Error', 'link-bench' ),
 		'blocked' => __( 'Blocked', 'link-bench' ),
+		'moved'   => __( 'Moved', 'link-bench' ),
 	);
 	foreach ( $result_labels as $value => $label ) {
 		echo '<option value="' . esc_attr( $value ) . '"' . selected( $filters['outcome'], $value, false ) . '>' . esc_html( $label ) . '</option>';
@@ -681,13 +794,18 @@ function link_bench_render_stats( $counts, $current ) {
 	$stats = array(
 		'attention'    => array(
 			'label' => __( 'Needs a look', 'link-bench' ),
-			'count' => (int) $counts['broken'] + (int) $counts['inconclusive'],
+			'count' => (int) $counts['broken'] + (int) $counts['redirect'] + (int) $counts['inconclusive'],
 			'class' => 'lb-stat-broken',
 		),
 		'broken'       => array(
 			'label' => __( 'Broken', 'link-bench' ),
 			'count' => (int) $counts['broken'],
 			'class' => 'lb-stat-broken',
+		),
+		'redirect'     => array(
+			'label' => __( 'Moved', 'link-bench' ),
+			'count' => (int) $counts['redirect'],
+			'class' => 'lb-stat-redirect',
 		),
 		'inconclusive' => array(
 			'label' => __( 'Blocked', 'link-bench' ),
@@ -789,7 +907,17 @@ function link_bench_render_code_filters( $view, $selected ) {
 function link_bench_render_table( $rows, $places, $view ) {
 	echo '<div class="lb-list">';
 	foreach ( $rows as $row ) {
+		$row_places = isset( $places[ (int) $row->id ] ) ? $places[ (int) $row->id ] : array();
+		$image_only = $row_places && ! array_filter(
+			$row_places,
+			function ( $place ) {
+				return 'image' !== $place->source_type;
+			}
+		);
 		$mark  = link_bench_mark( $row->status );
+		if ( $image_only && 'broken' === $row->status ) {
+			$mark['label'] = __( 'Missing image', 'link-bench' );
+		}
 		$when  = $row->checked_at ? wp_date( 'M j, Y g:i a', strtotime( $row->checked_at . ' UTC' ) ) : __( 'Not yet', 'link-bench' );
 		$class = 'lb-card lb-card-' . sanitize_html_class( $row->status );
 		echo '<article class="' . esc_attr( $class ) . '">';
@@ -798,10 +926,18 @@ function link_bench_render_table( $rows, $places, $view ) {
 		echo '<div class="lb-badge">' . esc_html( $mark['label'] ) . '</div>';
 		echo '<div class="lb-url-row">';
 		echo '<a class="lb-url" href="' . esc_url( $row->url ) . '" target="_blank" rel="noopener noreferrer">' . esc_html( $row->url ) . '</a>';
-		if ( 'broken' === $row->status || 'inconclusive' === $row->status ) {
+		if ( in_array( $row->status, array( 'broken', 'inconclusive', 'redirect' ), true ) ) {
 			echo '<button type="button" class="button lb-server" data-id="' . (int) $row->id . '">' . esc_html__( 'What the server sees', 'link-bench' ) . '</button>';
 		}
 		echo '</div></div>';
+		echo '<div class="lb-card-actions">';
+		if ( 'ignored' !== $row->status ) {
+			echo '<form method="post">';
+			echo '<input type="hidden" name="link_id" value="' . (int) $row->id . '">';
+			wp_nonce_field( 'link_bench_recheck_' . (int) $row->id );
+			submit_button( __( 'Recheck', 'link-bench' ), 'secondary', 'link_bench_recheck', false );
+			echo '</form>';
+		}
 		echo '<form method="post">';
 		echo '<input type="hidden" name="link_id" value="' . (int) $row->id . '">';
 		if ( 'ignored' === $row->status ) {
@@ -812,18 +948,20 @@ function link_bench_render_table( $rows, $places, $view ) {
 			submit_button( __( 'Ignore', 'link-bench' ), 'secondary', 'link_bench_ignore', false );
 		}
 		echo '</form>';
-		echo '</div>';
+		echo '</div></div>';
 		echo '<div class="lb-meta">';
 		echo '<span class="lb-chip">' . esc_html( $when ) . '</span>';
 		if ( $row->detail ) {
 			echo '<span class="lb-chip">' . esc_html( $row->detail ) . '</span>';
 		}
+		if ( 'redirect' === $row->status && ! empty( $row->final_url ) ) {
+			echo '<span class="lb-chip">' . esc_html__( 'Lands on', 'link-bench' ) . ' <a href="' . esc_url( $row->final_url ) . '" target="_blank" rel="noopener noreferrer">' . esc_html( $row->final_url ) . '</a></span>';
+		}
 		echo '<span class="lb-chip">';
-		link_bench_render_places( isset( $places[ (int) $row->id ] ) ? $places[ (int) $row->id ] : array() );
+		link_bench_render_places( $row_places );
 		echo '</span>';
 		echo '</div>';
-		if ( 'broken' === $row->status || 'inconclusive' === $row->status ) {
-			$row_places = isset( $places[ (int) $row->id ] ) ? $places[ (int) $row->id ] : array();
+		if ( in_array( $row->status, array( 'broken', 'inconclusive', 'redirect' ), true ) ) {
 			echo '<div class="lb-work">';
 			link_bench_render_fix( $row, $row_places );
 			echo '</div>';
@@ -847,8 +985,15 @@ function link_bench_render_places( $places ) {
 	$shown = array_slice( $places, 0, 4 );
 	$bits  = array();
 	foreach ( $shown as $place ) {
-		$url = link_bench_place_edit_url( $place );
+		$url  = link_bench_place_edit_url( $place );
 		$text = $place->source_label ? $place->source_label : ( '#' . (int) $place->source_id );
+		if ( 'image' === $place->source_type ) {
+			$text = sprintf(
+				/* translators: %s: post or page title */
+				__( 'Image on %s', 'link-bench' ),
+				$text
+			);
+		}
 		if ( $url ) {
 			$bits[] = '<a href="' . esc_url( $url ) . '">' . esc_html( $text ) . '</a>';
 		} else {
@@ -1082,6 +1227,10 @@ function link_bench_render_pager( $total, $per, $paged, $view, $codes = array() 
 	$codes = link_bench_clean_codes( $codes );
 	if ( $codes ) {
 		$args['codes'] = implode( ',', $codes );
+	}
+	$search = link_bench_request_search();
+	if ( '' !== $search ) {
+		$args['q'] = $search;
 	}
 	echo '<div class="tablenav"><div class="tablenav-pages">';
 	echo paginate_links(

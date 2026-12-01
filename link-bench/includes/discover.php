@@ -4,9 +4,9 @@
  *
  * Purpose: Collect http and https URLs. Skip mailto, tel, and bare anchors.
  * Created: 2026-11-30
- * Modified: 2026-11-30
+ * Modified: 2026-12-01
  * Author: Doug Hesseltine
- * Version: 1.0.0
+ * Version: 1.11.0
  *
  * @package Link_Bench
  */
@@ -99,6 +99,65 @@ function link_bench_extract( $html, $home ) {
 }
 
 /**
+ * Image addresses from img src and srcset.
+ *
+ * @param string $html HTML or post content.
+ * @param string $home Site home URL.
+ * @return string[] Absolute URLs keyed by hash.
+ */
+function link_bench_extract_images( $html, $home ) {
+	$urls = array();
+	if ( ! preg_match_all( '/<img\b[^>]*>/i', (string) $html, $tags ) ) {
+		return $urls;
+	}
+	foreach ( $tags[0] as $tag ) {
+		if ( preg_match( '/\bsrc\s*=\s*(?:"([^"]+)"|\'([^\']+)\'|([^\s"\'>]+))/i', $tag, $match ) ) {
+			$raw = '';
+			if ( '' !== $match[1] ) {
+				$raw = $match[1];
+			} elseif ( '' !== $match[2] ) {
+				$raw = $match[2];
+			} else {
+				$raw = $match[3];
+			}
+			link_bench_keep_url( $urls, $raw, $home );
+		}
+		if ( ! preg_match( '/\bsrcset\s*=\s*(?:"([^"]+)"|\'([^\']+)\')/i', $tag, $set ) ) {
+			continue;
+		}
+		$list = '' !== $set[1] ? $set[1] : $set[2];
+		foreach ( explode( ',', $list ) as $part ) {
+			$part = trim( $part );
+			if ( '' === $part ) {
+				continue;
+			}
+			$bits = preg_split( '/\s+/', $part );
+			link_bench_keep_url( $urls, $bits[0], $home );
+		}
+	}
+	return $urls;
+}
+
+/**
+ * Store one normalized URL unless its host is skipped.
+ *
+ * @param array  $urls Accumulator keyed by hash.
+ * @param string $raw  Raw address.
+ * @param string $home Site home URL.
+ */
+function link_bench_keep_url( &$urls, $raw, $home ) {
+	$normal = link_bench_normalize( $raw, $home );
+	if ( ! $normal ) {
+		return;
+	}
+	$host = strtolower( (string) wp_parse_url( $normal[0], PHP_URL_HOST ) );
+	if ( link_bench_host_skipped( $host ) ) {
+		return;
+	}
+	$urls[ $normal[1] ] = $normal[0];
+}
+
+/**
  * Add one place under a URL key.
  *
  * @param array  $found        Accumulator.
@@ -129,6 +188,7 @@ function link_bench_add_place( &$found, $url, $hash, $source_type, $source_id, $
  * @return array{found:int,added:int,removed:int}
  */
 function link_bench_discover() {
+	link_bench_drop_skipped();
 	$home  = home_url( '/' );
 	$found = array();
 	$paged = 1;
@@ -154,7 +214,14 @@ function link_bench_discover() {
 			}
 			$urls = link_bench_extract( $post->post_content, $home );
 			foreach ( $urls as $hash => $url ) {
+				if ( link_bench_host_skipped( (string) wp_parse_url( $url, PHP_URL_HOST ) ) ) {
+					continue;
+				}
 				link_bench_add_place( $found, $url, $hash, 'post', (int) $post->ID, $post->post_title );
+			}
+			$images = link_bench_extract_images( $post->post_content, $home );
+			foreach ( $images as $hash => $url ) {
+				link_bench_add_place( $found, $url, $hash, 'image', (int) $post->ID, $post->post_title );
 			}
 		}
 		$max = (int) $query->max_num_pages;
@@ -162,15 +229,29 @@ function link_bench_discover() {
 		wp_reset_postdata();
 	} while ( $paged <= $max );
 
+	$locations = get_nav_menu_locations();
+	$assigned  = array();
+	if ( is_array( $locations ) ) {
+		foreach ( $locations as $location => $menu_id ) {
+			$menu_id = (int) $menu_id;
+			if ( $menu_id ) {
+				$assigned[ $menu_id ][] = (string) $location;
+			}
+		}
+	}
+
 	$menus = wp_get_nav_menus();
 	foreach ( $menus as $menu ) {
-		$items = wp_get_nav_menu_items( $menu->term_id );
-		if ( ! is_array( $items ) ) {
-			continue;
+		$menu_locations = isset( $assigned[ (int) $menu->term_id ] ) ? $assigned[ (int) $menu->term_id ] : array( '' );
+		$visible        = array();
+		foreach ( $menu_locations as $location ) {
+			foreach ( link_bench_guest_menu_items( (int) $menu->term_id, $location ) as $item ) {
+				$visible[ (int) $item->ID ] = $item;
+			}
 		}
-		foreach ( $items as $item ) {
+		foreach ( $visible as $item ) {
 			$normal = link_bench_normalize( $item->url, $home );
-			if ( ! $normal ) {
+			if ( ! $normal || link_bench_host_skipped( (string) wp_parse_url( $normal[0], PHP_URL_HOST ) ) ) {
 				continue;
 			}
 			$label = $menu->name . ': ' . $item->title;
@@ -183,4 +264,34 @@ function link_bench_discover() {
 	}
 
 	return link_bench_sync( $found );
+}
+
+/**
+ * Menu items a logged-out visitor actually sees.
+ *
+ * Themes hide private and member pages with the wp_nav_menu_objects filter.
+ * Check now runs while an admin is logged in, so this steps down to a guest
+ * for that filter and then restores the user.
+ *
+ * @param int    $menu_id  Menu term id.
+ * @param string $location Theme location, or empty for an unassigned menu.
+ * @return object[]
+ */
+function link_bench_guest_menu_items( $menu_id, $location ) {
+	$items = wp_get_nav_menu_items( $menu_id );
+	if ( ! is_array( $items ) ) {
+		return array();
+	}
+	$args = (object) array(
+		'theme_location' => $location,
+		'menu'           => $menu_id,
+	);
+	$user_id = get_current_user_id();
+	wp_set_current_user( 0 );
+	try {
+		$visible = apply_filters( 'wp_nav_menu_objects', $items, $args );
+	} finally {
+		wp_set_current_user( $user_id );
+	}
+	return is_array( $visible ) ? $visible : array();
 }

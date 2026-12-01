@@ -7,13 +7,13 @@
  * and menu items.
  *
  * Created: 2026-11-30
- * Modified: 2026-11-30
+ * Modified: 2026-12-01
  * Author: Doug Hesseltine
- * Version: 1.10.0
+ * Version: 1.11.0
  *
  * Plugin Name: Link Bench
- * Description: Checks links in published posts, pages, and menus on this server. A 403 stays inconclusive. You preview and replace one URL at a time.
- * Version: 1.10.0
+ * Description: Checks links in published posts, pages, and the menu items a visitor sees. A 403 stays inconclusive. You preview and replace one URL at a time.
+ * Version: 1.11.0
  * Requires at least: 6.0
  * Requires PHP: 7.4
  * Author: Doug Hesseltine
@@ -29,9 +29,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'LINK_BENCH_VERSION', '1.10.0' );
+define( 'LINK_BENCH_VERSION', '1.11.0' );
 define( 'LINK_BENCH_UPDATE_URL', 'https://www.technologist.services/link-bench-update/link-bench.json' );
-define( 'LINK_BENCH_DB_VERSION', '4' );
+define( 'LINK_BENCH_DB_VERSION', '5' );
 define( 'LINK_BENCH_FILE', __FILE__ );
 define( 'LINK_BENCH_DIR', plugin_dir_path( __FILE__ ) );
 define( 'LINK_BENCH_BATCH', 15 );
@@ -82,5 +82,6 @@ function link_bench_cron() {
 	link_bench_discover();
 	link_bench_check_batch();
 	link_bench_notify();
+	link_bench_purge_log();
 }
 add_action( 'link_bench_hourly', 'link_bench_cron' );

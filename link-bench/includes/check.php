@@ -4,9 +4,9 @@
  *
  * Purpose: Browser-like GET. 404 is broken. 403 and bot walls are inconclusive.
  * Created: 2026-11-30
- * Modified: 2026-11-30
+ * Modified: 2026-12-01
  * Author: Doug Hesseltine
- * Version: 1.9.2
+ * Version: 1.11.0
  *
  * @package Link_Bench
  */
@@ -304,7 +304,7 @@ function link_bench_bot_wall( $got ) {
  * Classify one URL. Transport failures and 5xx responses get a second try.
  *
  * @param string $url Absolute URL.
- * @return array{status:string,code:int,detail:string}
+ * @return array{status:string,code:int,detail:string,final:string}
  */
 function link_bench_classify( $url ) {
 	$got = link_bench_follow( $url );
@@ -313,6 +313,7 @@ function link_bench_classify( $url ) {
 			'status' => 'broken',
 			'code'   => 0,
 			'detail' => $got['error'],
+			'final'  => '',
 		);
 	}
 	if ( $got['transport'] ) {
@@ -322,6 +323,7 @@ function link_bench_classify( $url ) {
 				'status' => 'broken',
 				'code'   => 0,
 				'detail' => 'The host did not answer after a second try.',
+				'final'  => '',
 			);
 		}
 	}
@@ -338,6 +340,7 @@ function link_bench_classify( $url ) {
 				'status' => 'broken',
 				'code'   => $shown,
 				'detail' => 'HTTP ' . $shown . ' after a second try.',
+				'final'  => '',
 			);
 		}
 	}
@@ -347,6 +350,7 @@ function link_bench_classify( $url ) {
 			'status' => 'broken',
 			'code'   => $code,
 			'detail' => 'HTTP ' . $code . '.',
+			'final'  => '',
 		);
 	}
 	if ( 401 === $code || 403 === $code || 429 === $code ) {
@@ -354,6 +358,7 @@ function link_bench_classify( $url ) {
 			'status' => 'inconclusive',
 			'code'   => $code,
 			'detail' => 'HTTP ' . $code . '. The host blocked the checker. This is not marked broken.',
+			'final'  => '',
 		);
 	}
 	if ( $code >= 200 && $code < 400 ) {
@@ -362,12 +367,23 @@ function link_bench_classify( $url ) {
 				'status' => 'inconclusive',
 				'code'   => $code,
 				'detail' => 'The response looks like a bot wall. This is not marked broken.',
+				'final'  => '',
+			);
+		}
+		$final = isset( $got['final'] ) ? (string) $got['final'] : $url;
+		if ( link_bench_address_moved( $url, $final ) ) {
+			return array(
+				'status' => 'redirect',
+				'code'   => $code,
+				'detail' => 'This address redirects.',
+				'final'  => $final,
 			);
 		}
 		return array(
 			'status' => 'ok',
 			'code'   => $code,
 			'detail' => 'HTTP ' . $code . '.',
+			'final'  => '',
 		);
 	}
 
@@ -375,7 +391,38 @@ function link_bench_classify( $url ) {
 		'status' => 'inconclusive',
 		'code'   => $code,
 		'detail' => 'HTTP ' . $code . '. This is not marked broken.',
+		'final'  => '',
 	);
+}
+
+/**
+ * True when the landing address is a different page than the one stored.
+ *
+ * A scheme change or a trailing slash is the same page.
+ *
+ * @param string $start Stored URL.
+ * @param string $final URL after redirects.
+ * @return bool
+ */
+function link_bench_address_moved( $start, $final ) {
+	return link_bench_address_key( $start ) !== link_bench_address_key( $final );
+}
+
+/**
+ * Host, path, and query. Scheme and a trailing slash do not count.
+ *
+ * @param string $url Absolute URL.
+ * @return string
+ */
+function link_bench_address_key( $url ) {
+	$normal = link_bench_normalize( $url, home_url( '/' ) );
+	$parts  = wp_parse_url( $normal ? $normal[0] : $url );
+	if ( empty( $parts['host'] ) ) {
+		return strtolower( (string) $url );
+	}
+	$path = isset( $parts['path'] ) ? untrailingslashit( $parts['path'] ) : '';
+	$query = isset( $parts['query'] ) ? '?' . $parts['query'] : '';
+	return strtolower( $parts['host'] ) . $path . $query;
 }
 
 /**
@@ -395,12 +442,15 @@ function link_bench_check_batch() {
 	$last    = '';
 	foreach ( $rows as $row ) {
 		$host = strtolower( (string) wp_parse_url( $row->url, PHP_URL_HOST ) );
+		if ( link_bench_host_skipped( $host ) ) {
+			continue;
+		}
 		if ( '' !== $last ) {
 			usleep( $host === $last ? 800000 : 400000 );
 		}
 		$last = $host;
 		$result = link_bench_classify( $row->url );
-		link_bench_save_result( (int) $row->id, $result['status'], $result['code'], $result['detail'] );
+		link_bench_save_result( (int) $row->id, $result['status'], $result['code'], $result['detail'], $result['final'] );
 		$checked++;
 	}
 	return $checked;

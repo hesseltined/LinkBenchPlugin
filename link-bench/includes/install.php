@@ -4,9 +4,9 @@
  *
  * Purpose: Store each URL once, plus the posts and menus where it appears.
  * Created: 2026-11-30
- * Modified: 2026-11-30
+ * Modified: 2026-12-01
  * Author: Doug Hesseltine
- * Version: 1.9.2
+ * Version: 1.11.0
  *
  * @package Link_Bench
  */
@@ -70,6 +70,7 @@ function link_bench_install_tables() {
 		valid_parent text NULL,
 		tail_words varchar(255) NULL,
 		parent_log text NULL,
+		final_url text NULL,
 		PRIMARY KEY  (id),
 		UNIQUE KEY url_hash (url_hash),
 		KEY status_checked (status, checked_at)
@@ -146,6 +147,7 @@ function link_bench_counts() {
 	$counts = array(
 		'ok'           => 0,
 		'broken'       => 0,
+		'redirect'     => 0,
 		'inconclusive' => 0,
 		'ignored'      => 0,
 		'unchecked'    => 0,
@@ -174,10 +176,10 @@ function link_bench_code_counts( $view ) {
 	global $wpdb;
 
 	$table = link_bench_links_table();
-	if ( 'broken' === $view || 'inconclusive' === $view ) {
+	if ( 'broken' === $view || 'inconclusive' === $view || 'redirect' === $view ) {
 		$where = $wpdb->prepare( 'status = %s', $view );
 	} else {
-		$where = "status IN ('broken','inconclusive')";
+		$where = "status IN ('broken','redirect','inconclusive')";
 	}
 	$rows = $wpdb->get_results(
 		"SELECT http_code AS code, COUNT(*) AS total FROM $table WHERE $where GROUP BY http_code ORDER BY total DESC, http_code ASC",
@@ -322,11 +324,12 @@ function link_bench_next_batch( $limit ) {
  * Save a check. A URL that leaves the broken state can mail again later.
  *
  * @param int    $id     Link id.
- * @param string $status ok, broken, or inconclusive.
+ * @param string $status ok, broken, redirect, or inconclusive.
  * @param int    $code   HTTP code, or 0.
  * @param string $detail Sentence for the screen.
+ * @param string $final  Address after redirects. Empty when it did not move.
  */
-function link_bench_save_result( $id, $status, $code, $detail ) {
+function link_bench_save_result( $id, $status, $code, $detail, $final = '' ) {
 	global $wpdb;
 
 	$table = link_bench_links_table();
@@ -343,9 +346,10 @@ function link_bench_save_result( $id, $status, $code, $detail ) {
 			'detail'     => $detail,
 			'checked_at' => current_time( 'mysql', true ),
 			'mailed'     => $mailed,
+			'final_url'  => mb_substr( (string) $final, 0, 2000 ),
 		),
 		array( 'id' => (int) $id ),
-		array( '%s', '%d', '%s', '%s', '%d' ),
+		array( '%s', '%d', '%s', '%s', '%d', '%s' ),
 		array( '%d' )
 	);
 	if ( ! $old ) {
@@ -354,10 +358,12 @@ function link_bench_save_result( $id, $status, $code, $detail ) {
 	$outcome = 'ok';
 	if ( 'inconclusive' === $status ) {
 		$outcome = 'blocked';
+	} elseif ( 'redirect' === $status ) {
+		$outcome = 'moved';
 	} elseif ( 'ok' !== $status ) {
 		$outcome = 'error';
 	}
-	link_bench_log( 'check', $outcome, $old->url, '', $code, $detail );
+	link_bench_log( 'check', $outcome, $old->url, (string) $final, $code, $detail );
 }
 
 /**
@@ -458,37 +464,39 @@ function link_bench_mark_mailed( $ids ) {
 /**
  * One page of results.
  *
- * @param string     $view   attention, ok, broken, inconclusive, ignored, or unchecked.
+ * @param string     $view   attention, ok, broken, redirect, inconclusive, ignored, or unchecked.
  * @param int        $paged  Page number.
  * @param int        $per    Rows per page.
  * @param array<int> $codes  HTTP codes to keep. Empty means every code in the view.
+ * @param string     $search URL or detail text. Empty shows the whole view.
  * @return array{rows:array,total:int,view:string}
  */
-function link_bench_list( $view, $paged, $per, $codes = array() ) {
+function link_bench_list( $view, $paged, $per, $codes = array(), $search = '' ) {
 	global $wpdb;
 
 	$table = link_bench_links_table();
-	$views = array( 'ok', 'broken', 'inconclusive', 'ignored', 'unchecked' );
+	$views = array( 'ok', 'broken', 'redirect', 'inconclusive', 'ignored', 'unchecked' );
 	if ( in_array( $view, $views, true ) ) {
 		$where = $wpdb->prepare( 'status = %s', $view );
 	} else {
-		$where = "status IN ('broken','inconclusive')";
+		$where = "status IN ('broken','redirect','inconclusive')";
 		$view  = 'attention';
 	}
 	$codes = link_bench_clean_codes( $codes );
 	if ( $codes ) {
 		$where .= ' AND http_code IN (' . implode( ',', $codes ) . ')';
 	}
+	$search = trim( (string) $search );
+	if ( '' !== $search ) {
+		$like   = '%' . $wpdb->esc_like( $search ) . '%';
+		$where .= $wpdb->prepare( ' AND (url LIKE %s OR detail LIKE %s OR final_url LIKE %s)', $like, $like, $like );
+	}
 	$total  = (int) $wpdb->get_var( "SELECT COUNT(*) FROM $table WHERE $where" );
 	$paged  = max( 1, (int) $paged );
 	$per    = max( 1, (int) $per );
 	$offset = ( $paged - 1 ) * $per;
 	$rows   = $wpdb->get_results(
-		$wpdb->prepare(
-			"SELECT * FROM $table WHERE $where ORDER BY FIELD(status, 'broken', 'inconclusive', 'unchecked', 'ok', 'ignored'), checked_at DESC, id DESC LIMIT %d OFFSET %d",
-			$per,
-			$offset
-		)
+		"SELECT * FROM $table WHERE $where ORDER BY FIELD(status, 'broken', 'redirect', 'inconclusive', 'unchecked', 'ok', 'ignored'), checked_at DESC, id DESC LIMIT $per OFFSET $offset"
 	);
 	if ( ! is_array( $rows ) ) {
 		$rows = array();
@@ -524,4 +532,124 @@ function link_bench_places_for( $ids ) {
 		$grouped[ (int) $row->link_id ][] = $row;
 	}
 	return $grouped;
+}
+
+/**
+ * Hosts the checker should leave alone.
+ *
+ * @return string[]
+ */
+function link_bench_skip_hosts() {
+	$stored = get_option( 'link_bench_skip_hosts', array() );
+	if ( ! is_array( $stored ) ) {
+		return array();
+	}
+	return array_values( $stored );
+}
+
+/**
+ * Turn a textarea into host names.
+ *
+ * @param string $raw One host per line, or a pasted URL.
+ * @return string[]
+ */
+function link_bench_clean_hosts( $raw ) {
+	$out  = array();
+	$bits = preg_split( '/[\s,]+/', strtolower( (string) $raw ) );
+	if ( ! is_array( $bits ) ) {
+		return array();
+	}
+	foreach ( $bits as $bit ) {
+		$bit = preg_replace( '#^https?://#', '', $bit );
+		$bit = preg_replace( '#/.*$#', '', (string) $bit );
+		$bit = trim( (string) $bit, '.' );
+		if ( ! preg_match( '/^(?:[a-z0-9-]+\.)+[a-z]{2,}$/', $bit ) ) {
+			continue;
+		}
+		$out[ $bit ] = $bit;
+	}
+	return array_values( $out );
+}
+
+/**
+ * Whether this host, or a parent that was skipped, should stay out of the queue.
+ *
+ * @param string $host Hostname.
+ * @return bool
+ */
+function link_bench_host_skipped( $host ) {
+	$host = strtolower( (string) $host );
+	if ( '' === $host ) {
+		return false;
+	}
+	foreach ( link_bench_skip_hosts() as $skip ) {
+		if ( $host === $skip || substr( $host, -1 * ( strlen( $skip ) + 1 ) ) === '.' . $skip ) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Remove queued URLs on skipped hosts so they are not mailed again.
+ *
+ * @return int Rows removed.
+ */
+function link_bench_drop_skipped() {
+	global $wpdb;
+
+	if ( ! link_bench_skip_hosts() ) {
+		return 0;
+	}
+	$table = link_bench_links_table();
+	$rows  = $wpdb->get_results( "SELECT id, url FROM $table" );
+	if ( ! is_array( $rows ) ) {
+		return 0;
+	}
+	$removed = 0;
+	foreach ( $rows as $row ) {
+		$host = strtolower( (string) wp_parse_url( $row->url, PHP_URL_HOST ) );
+		if ( ! link_bench_host_skipped( $host ) ) {
+			continue;
+		}
+		$wpdb->delete( link_bench_places_table(), array( 'link_id' => (int) $row->id ), array( '%d' ) );
+		$wpdb->delete( $table, array( 'id' => (int) $row->id ), array( '%d' ) );
+		$removed++;
+	}
+	return $removed;
+}
+
+/**
+ * Delete log rows past the age or the row cap from Settings.
+ *
+ * Zero means that limit is off.
+ *
+ * @return int Rows removed.
+ */
+function link_bench_purge_log() {
+	global $wpdb;
+
+	$days = max( 0, (int) get_option( 'link_bench_log_days', 0 ) );
+	$max  = max( 0, (int) get_option( 'link_bench_log_max', 0 ) );
+	if ( $days < 1 && $max < 1 ) {
+		return 0;
+	}
+	$table   = link_bench_log_table();
+	$removed = 0;
+	if ( $days > 0 ) {
+		$cutoff  = gmdate( 'Y-m-d H:i:s', time() - ( $days * DAY_IN_SECONDS ) );
+		$removed += (int) $wpdb->query( $wpdb->prepare( "DELETE FROM $table WHERE created_at < %s", $cutoff ) );
+	}
+	if ( $max > 0 ) {
+		$count = (int) $wpdb->get_var( "SELECT COUNT(*) FROM $table" );
+		$extra = $count - $max;
+		if ( $extra > 0 ) {
+			$ids = $wpdb->get_col( $wpdb->prepare( "SELECT id FROM $table ORDER BY id ASC LIMIT %d", $extra ) );
+			$ids = array_filter( array_map( 'intval', (array) $ids ) );
+			if ( $ids ) {
+				$removed += (int) $wpdb->query( 'DELETE FROM ' . $table . ' WHERE id IN (' . implode( ',', $ids ) . ')' );
+			}
+		}
+	}
+	return $removed;
 }

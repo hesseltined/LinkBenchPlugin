@@ -6,7 +6,7 @@
  * Created: 2026-11-30
  * Modified: 2026-11-30
  * Author: Doug Hesseltine
- * Version: 1.8.0
+ * Version: 1.11.0
  *
  * @package Link_Bench
  */
@@ -394,6 +394,111 @@ function link_bench_swap_hrefs( $html, $old_url, $new_url, $home ) {
 }
 
 /**
+ * Replace img src and srcset values that normalize to the old URL.
+ *
+ * @param string $html    HTML.
+ * @param string $old_url Stored URL.
+ * @param string $new_url Replacement URL.
+ * @param string $home    Site home URL.
+ * @return array{0:string,1:int}
+ */
+function link_bench_swap_images( $html, $old_url, $new_url, $home ) {
+	$count = 0;
+	$next  = preg_replace_callback(
+		'/<img\b[^>]*>/i',
+		function ( $match ) use ( $old_url, $new_url, $home, &$count ) {
+			$tag = link_bench_swap_attr( $match[0], 'src', $old_url, $new_url, $home, $count );
+			return link_bench_swap_srcset( $tag, $old_url, $new_url, $home, $count );
+		},
+		(string) $html
+	);
+	if ( ! is_string( $next ) ) {
+		return array( (string) $html, 0 );
+	}
+	return array( $next, $count );
+}
+
+/**
+ * Replace one attribute when its URL matches.
+ *
+ * @param string $tag     HTML tag.
+ * @param string $attr    Attribute name.
+ * @param string $old_url Stored URL.
+ * @param string $new_url Replacement URL.
+ * @param string $home    Site home URL.
+ * @param int    $count   Running count.
+ * @return string
+ */
+function link_bench_swap_attr( $tag, $attr, $old_url, $new_url, $home, &$count ) {
+	$pattern = '/\b' . preg_quote( $attr, '/' ) . '\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s"\'>]+))/i';
+	if ( ! preg_match( $pattern, $tag, $found ) ) {
+		return $tag;
+	}
+	$raw   = '';
+	$quote = '"';
+	if ( preg_match( '/=\s*"([^"]*)"/', $found[0], $quoted ) ) {
+		$raw = $quoted[1];
+	} elseif ( preg_match( "/=\s*'([^']*)'/", $found[0], $quoted ) ) {
+		$raw   = $quoted[1];
+		$quote = "'";
+	} elseif ( isset( $found[3] ) ) {
+		$raw = $found[3];
+	}
+	$normal = link_bench_normalize( $raw, $home );
+	if ( ! $normal || $normal[0] !== $old_url ) {
+		return $tag;
+	}
+	$count++;
+	$next = preg_replace(
+		$pattern,
+		$attr . '=' . $quote . esc_attr( $new_url ) . $quote,
+		$tag,
+		1
+	);
+	return is_string( $next ) ? $next : $tag;
+}
+
+/**
+ * Replace matching URLs inside a srcset list.
+ *
+ * @param string $tag     HTML tag.
+ * @param string $old_url Stored URL.
+ * @param string $new_url Replacement URL.
+ * @param string $home    Site home URL.
+ * @param int    $count   Running count.
+ * @return string
+ */
+function link_bench_swap_srcset( $tag, $old_url, $new_url, $home, &$count ) {
+	if ( ! preg_match( '/\bsrcset\s*=\s*(?:"([^"]*)"|\'([^\']*)\')/i', $tag, $found ) ) {
+		return $tag;
+	}
+	$list  = '' !== $found[1] ? $found[1] : $found[2];
+	$quote = '' !== $found[1] ? '"' : "'";
+	$parts = explode( ',', $list );
+	$any   = false;
+	foreach ( $parts as $index => $part ) {
+		$trimmed = trim( $part );
+		if ( '' === $trimmed ) {
+			continue;
+		}
+		$bits   = preg_split( '/\s+/', $trimmed );
+		$normal = link_bench_normalize( $bits[0], $home );
+		if ( ! $normal || $normal[0] !== $old_url ) {
+			continue;
+		}
+		$bits[0]       = $new_url;
+		$parts[ $index ] = ' ' . implode( ' ', $bits );
+		$count++;
+		$any = true;
+	}
+	if ( ! $any ) {
+		return $tag;
+	}
+	$written = esc_attr( trim( implode( ',', $parts ) ) );
+	return preg_replace( '/\bsrcset\s*=\s*(?:"[^"]*"|\'[^\']*\')/i', 'srcset=' . $quote . $written . $quote, $tag, 1 );
+}
+
+/**
  * Point one menu item at the new URL.
  *
  * @param int    $item_id Menu item post id.
@@ -489,7 +594,9 @@ function link_bench_replace_link( $link_id, $raw_url ) {
 			continue;
 		}
 		$swapped = link_bench_swap_hrefs( $post->post_content, $row->url, $new_url, $home );
-		if ( $swapped[1] < 1 || $swapped[0] === $post->post_content ) {
+		$images  = link_bench_swap_images( $swapped[0], $row->url, $new_url, $home );
+		$changed_here = (int) $swapped[1] + (int) $images[1];
+		if ( $changed_here < 1 || $images[0] === $post->post_content ) {
 			continue;
 		}
 		wp_save_post_revision( $post_id );
@@ -497,7 +604,7 @@ function link_bench_replace_link( $link_id, $raw_url ) {
 		$wpdb->update(
 			$wpdb->posts,
 			array(
-				'post_content'      => $swapped[0],
+				'post_content'      => $images[0],
 				'post_modified'     => current_time( 'mysql' ),
 				'post_modified_gmt' => current_time( 'mysql', true ),
 			),
@@ -506,7 +613,7 @@ function link_bench_replace_link( $link_id, $raw_url ) {
 			array( '%d' )
 		);
 		clean_post_cache( $post_id );
-		$hrefs += (int) $swapped[1];
+		$hrefs += $changed_here;
 	}
 
 	$changed = $hrefs + $menus;
@@ -527,7 +634,7 @@ function link_bench_replace_link( $link_id, $raw_url ) {
 			set_time_limit( 60 );
 		}
 		$result = link_bench_classify( $fresh->url );
-		link_bench_save_result( (int) $fresh->id, $result['status'], $result['code'], $result['detail'] );
+		link_bench_save_result( (int) $fresh->id, $result['status'], $result['code'], $result['detail'], $result['final'] );
 		$detail = $result['detail'];
 	}
 
