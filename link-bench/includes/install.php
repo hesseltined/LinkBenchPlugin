@@ -6,7 +6,7 @@
  * Created: 2026-11-30
  * Modified: 2026-11-30
  * Author: Doug Hesseltine
- * Version: 1.3.0
+ * Version: 1.9.2
  *
  * @package Link_Bench
  */
@@ -36,6 +36,16 @@ function link_bench_places_table() {
 }
 
 /**
+ * Change log table name.
+ *
+ * @return string
+ */
+function link_bench_log_table() {
+	global $wpdb;
+	return $wpdb->prefix . 'link_bench_log';
+}
+
+/**
  * Create or update the queue tables.
  */
 function link_bench_install_tables() {
@@ -46,6 +56,7 @@ function link_bench_install_tables() {
 	$charset = $wpdb->get_charset_collate();
 	$links   = link_bench_links_table();
 	$places  = link_bench_places_table();
+	$log     = link_bench_log_table();
 
 	$sql_links = "CREATE TABLE $links (
 		id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
@@ -74,9 +85,54 @@ function link_bench_install_tables() {
 		KEY link_id (link_id)
 	) $charset;";
 
+	$sql_log = "CREATE TABLE $log (
+		id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+		created_at datetime NOT NULL,
+		user_id bigint(20) unsigned NOT NULL DEFAULT 0,
+		action varchar(20) NOT NULL,
+		outcome varchar(20) NOT NULL,
+		old_url text NOT NULL,
+		new_url text NOT NULL,
+		http_code smallint(6) NOT NULL DEFAULT 0,
+		message text NOT NULL,
+		PRIMARY KEY  (id),
+		KEY action_created (action, created_at),
+		KEY outcome_created (outcome, created_at)
+	) $charset;";
+
 	dbDelta( $sql_links );
 	dbDelta( $sql_places );
+	dbDelta( $sql_log );
 	update_option( 'link_bench_db_version', LINK_BENCH_DB_VERSION, false );
+}
+
+/**
+ * Record one change or check.
+ *
+ * @param string $action   replace, ignore, unignore, or check.
+ * @param string $outcome  ok, error, or blocked.
+ * @param string $old_url  URL before the change, or the URL that was checked.
+ * @param string $new_url  Replacement URL. Empty when there is none.
+ * @param int    $code     HTTP code, or 0.
+ * @param string $message  What happened.
+ */
+function link_bench_log( $action, $outcome, $old_url, $new_url, $code, $message ) {
+	global $wpdb;
+
+	$wpdb->insert(
+		link_bench_log_table(),
+		array(
+			'created_at' => current_time( 'mysql', true ),
+			'user_id'    => (int) get_current_user_id(),
+			'action'     => $action,
+			'outcome'    => $outcome,
+			'old_url'    => (string) $old_url,
+			'new_url'    => (string) $new_url,
+			'http_code'  => (int) $code,
+			'message'    => mb_substr( (string) $message, 0, 500 ),
+		),
+		array( '%s', '%d', '%s', '%s', '%s', '%s', '%d', '%s' )
+	);
 }
 
 /**
@@ -106,6 +162,61 @@ function link_bench_counts() {
 		}
 	}
 	return $counts;
+}
+
+/**
+ * How many problem links returned each HTTP code, fullest first.
+ *
+ * @param string $view attention, broken, or inconclusive.
+ * @return array<int,array{code:int,total:int}>
+ */
+function link_bench_code_counts( $view ) {
+	global $wpdb;
+
+	$table = link_bench_links_table();
+	if ( 'broken' === $view || 'inconclusive' === $view ) {
+		$where = $wpdb->prepare( 'status = %s', $view );
+	} else {
+		$where = "status IN ('broken','inconclusive')";
+	}
+	$rows = $wpdb->get_results(
+		"SELECT http_code AS code, COUNT(*) AS total FROM $table WHERE $where GROUP BY http_code ORDER BY total DESC, http_code ASC",
+		ARRAY_A
+	);
+	if ( ! is_array( $rows ) ) {
+		return array();
+	}
+	$out = array();
+	foreach ( $rows as $row ) {
+		$out[] = array(
+			'code'  => (int) $row['code'],
+			'total' => (int) $row['total'],
+		);
+	}
+	return $out;
+}
+
+/**
+ * Keep only real HTTP codes, plus 0 for a host that never answered.
+ *
+ * @param array<int|string> $codes Raw codes.
+ * @return array<int,int>
+ */
+function link_bench_clean_codes( $codes ) {
+	$out = array();
+	foreach ( (array) $codes as $code ) {
+		if ( ! is_scalar( $code ) || ! preg_match( '/^\d{1,3}$/', (string) $code ) ) {
+			continue;
+		}
+		$code = (int) $code;
+		if ( $code > 599 ) {
+			continue;
+		}
+		$out[ $code ] = $code;
+	}
+	$out = array_values( $out );
+	sort( $out, SORT_NUMERIC );
+	return $out;
 }
 
 /**
@@ -219,7 +330,7 @@ function link_bench_save_result( $id, $status, $code, $detail ) {
 	global $wpdb;
 
 	$table = link_bench_links_table();
-	$old   = $wpdb->get_row( $wpdb->prepare( "SELECT status, mailed FROM $table WHERE id = %d", (int) $id ) );
+	$old   = $wpdb->get_row( $wpdb->prepare( "SELECT status, mailed, url FROM $table WHERE id = %d", (int) $id ) );
 	$mailed = 0;
 	if ( 'broken' === $status && $old && 'broken' === $old->status ) {
 		$mailed = (int) $old->mailed;
@@ -237,27 +348,69 @@ function link_bench_save_result( $id, $status, $code, $detail ) {
 		array( '%s', '%d', '%s', '%s', '%d' ),
 		array( '%d' )
 	);
+	if ( ! $old ) {
+		return;
+	}
+	$outcome = 'ok';
+	if ( 'inconclusive' === $status ) {
+		$outcome = 'blocked';
+	} elseif ( 'ok' !== $status ) {
+		$outcome = 'error';
+	}
+	link_bench_log( 'check', $outcome, $old->url, '', $code, $detail );
 }
 
 /**
- * Skip this URL until it disappears from the content and comes back.
+ * Skip this URL until someone chooses Un-ignore.
  *
  * @param int $id Link id.
  */
 function link_bench_ignore( $id ) {
 	global $wpdb;
 
+	$row = link_bench_get_link( $id );
+	if ( ! $row || 'ignored' === $row->status ) {
+		return;
+	}
 	$wpdb->update(
 		link_bench_links_table(),
 		array(
 			'status' => 'ignored',
-			'detail' => 'Ignored. Link Bench skips this URL until it leaves the site and comes back.',
+			'detail' => 'Ignored. Open Ignored and choose Un-ignore to check this URL again.',
 			'mailed' => 0,
 		),
 		array( 'id' => (int) $id ),
 		array( '%s', '%s', '%d' ),
 		array( '%d' )
 	);
+	link_bench_log( 'ignore', 'ok', $row->url, '', (int) $row->http_code, 'Ignored.' );
+}
+
+/**
+ * Put an ignored URL back in the check queue.
+ *
+ * @param int $id Link id.
+ * @return bool True when a row was waiting and is now unchecked.
+ */
+function link_bench_unignore( $id ) {
+	global $wpdb;
+
+	$row = link_bench_get_link( $id );
+	if ( ! $row || 'ignored' !== $row->status ) {
+		return false;
+	}
+	$table = link_bench_links_table();
+	$done  = $wpdb->query(
+		$wpdb->prepare(
+			"UPDATE $table SET status = 'unchecked', http_code = 0, detail = '', checked_at = NULL, mailed = 0 WHERE id = %d AND status = 'ignored'",
+			(int) $id
+		)
+	);
+	if ( (int) $done < 1 ) {
+		return false;
+	}
+	link_bench_log( 'unignore', 'ok', $row->url, '', 0, 'Back in the queue.' );
+	return true;
 }
 
 /**
@@ -269,7 +422,19 @@ function link_bench_unmailed_broken() {
 	global $wpdb;
 
 	$table = link_bench_links_table();
-	return $wpdb->get_results( "SELECT id, url, detail FROM $table WHERE status = 'broken' AND mailed = 0 ORDER BY id ASC" );
+	return $wpdb->get_results( "SELECT id, url, detail, http_code, checked_at FROM $table WHERE status = 'broken' AND mailed = 0 ORDER BY id ASC" );
+}
+
+/**
+ * Every broken URL, mailed or not.
+ *
+ * @return array<int,object>
+ */
+function link_bench_current_broken() {
+	global $wpdb;
+
+	$table = link_bench_links_table();
+	return $wpdb->get_results( "SELECT id, url, detail, http_code, checked_at FROM $table WHERE status = 'broken' ORDER BY id ASC" );
 }
 
 /**
@@ -293,12 +458,13 @@ function link_bench_mark_mailed( $ids ) {
 /**
  * One page of results.
  *
- * @param string $view   attention, ok, broken, inconclusive, ignored, or unchecked.
- * @param int    $paged  Page number.
- * @param int    $per    Rows per page.
- * @return array{rows:array,total:int}
+ * @param string     $view   attention, ok, broken, inconclusive, ignored, or unchecked.
+ * @param int        $paged  Page number.
+ * @param int        $per    Rows per page.
+ * @param array<int> $codes  HTTP codes to keep. Empty means every code in the view.
+ * @return array{rows:array,total:int,view:string}
  */
-function link_bench_list( $view, $paged, $per ) {
+function link_bench_list( $view, $paged, $per, $codes = array() ) {
 	global $wpdb;
 
 	$table = link_bench_links_table();
@@ -308,6 +474,10 @@ function link_bench_list( $view, $paged, $per ) {
 	} else {
 		$where = "status IN ('broken','inconclusive')";
 		$view  = 'attention';
+	}
+	$codes = link_bench_clean_codes( $codes );
+	if ( $codes ) {
+		$where .= ' AND http_code IN (' . implode( ',', $codes ) . ')';
 	}
 	$total  = (int) $wpdb->get_var( "SELECT COUNT(*) FROM $table WHERE $where" );
 	$paged  = max( 1, (int) $paged );

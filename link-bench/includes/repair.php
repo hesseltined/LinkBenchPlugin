@@ -6,7 +6,7 @@
  * Created: 2026-11-30
  * Modified: 2026-11-30
  * Author: Doug Hesseltine
- * Version: 1.3.0
+ * Version: 1.8.0
  *
  * @package Link_Bench
  */
@@ -424,25 +424,31 @@ function link_bench_point_menu_item( $item_id, $new_url ) {
 function link_bench_replace_link( $link_id, $raw_url ) {
 	$row = link_bench_get_link( $link_id );
 	if ( ! $row ) {
+		$message = 'That row is gone. Run Check now and try the current list.';
+		link_bench_log( 'replace', 'error', '', trim( (string) $raw_url ), 0, $message );
 		return array(
 			'ok'      => false,
-			'message' => 'That row is gone. Run Check now and try the current list.',
+			'message' => $message,
 		);
 	}
 
 	$home   = home_url( '/' );
 	$normal = link_bench_loose_url( $raw_url, $home );
 	if ( ! $normal ) {
+		$message = 'Paste a full URL, or a path on this site.';
+		link_bench_log( 'replace', 'error', $row->url, trim( (string) $raw_url ), 0, $message );
 		return array(
 			'ok'      => false,
-			'message' => 'Paste a full URL, or a path on this site.',
+			'message' => $message,
 		);
 	}
 	$new_url = $normal[0];
 	if ( $new_url === $row->url ) {
+		$message = 'That URL is the same as the one on this row.';
+		link_bench_log( 'replace', 'error', $row->url, $new_url, 0, $message );
 		return array(
 			'ok'      => false,
-			'message' => 'That URL is the same as the one on this row.',
+			'message' => $message,
 		);
 	}
 
@@ -505,9 +511,11 @@ function link_bench_replace_link( $link_id, $raw_url ) {
 
 	$changed = $hrefs + $menus;
 	if ( $changed < 1 ) {
+		$message = 'Link Bench could not find that address in the listed posts or menus.';
+		link_bench_log( 'replace', 'error', $row->url, $new_url, 0, $message );
 		return array(
 			'ok'      => false,
-			'message' => 'Link Bench could not find that address in the listed posts or menus.',
+			'message' => $message,
 		);
 	}
 
@@ -533,6 +541,7 @@ function link_bench_replace_link( $link_id, $raw_url ) {
 	} else {
 		$message = $where;
 	}
+	link_bench_log( 'replace', 'ok', $row->url, $new_url, 0, $message );
 	return array(
 		'ok'      => true,
 		'message' => $message,
@@ -760,14 +769,155 @@ function link_bench_title_from_html( $html ) {
  * @param string $html HTML.
  * @return string
  */
-function link_bench_excerpt_from_html( $html ) {
-	$html = preg_replace( '/<script\b[^>]*>.*?<\/script>/is', ' ', (string) $html );
-	$html = preg_replace( '/<style\b[^>]*>.*?<\/style>/is', ' ', (string) $html );
-	$text = link_bench_plain( $html );
-	if ( strlen( $text ) > 500 ) {
-		$text = substr( $text, 0, 497 ) . '...';
+function link_bench_excerpt_from_html( $html, $limit = 500 ) {
+	$html  = preg_replace( '/<script\b[^>]*>.*?<\/script>/is', ' ', (string) $html );
+	$html  = preg_replace( '/<style\b[^>]*>.*?<\/style>/is', ' ', (string) $html );
+	$text  = link_bench_plain( $html );
+	$limit = max( 40, (int) $limit );
+	if ( strlen( $text ) > $limit ) {
+		$text = substr( $text, 0, $limit - 3 ) . '...';
 	}
 	return $text;
+}
+
+/**
+ * One meta content value. Attribute is name or property.
+ *
+ * @param string $html  HTML.
+ * @param string $attr  name or property.
+ * @param string $value Attribute value to match.
+ * @return string
+ */
+function link_bench_meta_value( $html, $attr, $value ) {
+	if ( ! preg_match_all( '/<meta\b[^>]*>/i', (string) $html, $tags ) ) {
+		return '';
+	}
+	$wanted = strtolower( $value );
+	foreach ( $tags[0] as $tag ) {
+		if ( ! preg_match( '/\b' . preg_quote( $attr, '/' ) . '\s*=\s*(["\'])([^"\']*)\1/i', $tag, $key ) ) {
+			continue;
+		}
+		if ( strtolower( $key[2] ) !== $wanted ) {
+			continue;
+		}
+		if ( ! preg_match( '/\bcontent\s*=\s*(["\'])(.*?)\1/is', $tag, $content ) ) {
+			continue;
+		}
+		return mb_substr( link_bench_plain( $content[2] ), 0, 240 );
+	}
+	return '';
+}
+
+/**
+ * Title, description, site name, and first heading from a response body.
+ *
+ * @param string $html HTML.
+ * @return array{title:string,description:string,site:string,heading:string}
+ */
+function link_bench_page_meta( $html ) {
+	$heading = '';
+	if ( preg_match( '/<h1\b[^>]*>(.*?)<\/h1>/is', (string) $html, $match ) ) {
+		$heading = mb_substr( link_bench_plain( $match[1] ), 0, 180 );
+	}
+	$site = link_bench_meta_value( $html, 'property', 'og:site_name' );
+	if ( '' === $site ) {
+		$site = link_bench_meta_value( $html, 'name', 'application-name' );
+	}
+	return array(
+		'title'       => link_bench_title_from_html( $html ),
+		'description' => link_bench_meta_value( $html, 'name', 'description' ),
+		'site'        => $site,
+		'heading'     => $heading,
+	);
+}
+
+/**
+ * Headers that name a firewall, a login, or a rate limit.
+ *
+ * @param array $headers Lowercase header map.
+ * @return array<int,array{name:string,value:string}>
+ */
+function link_bench_public_headers( $headers ) {
+	$keep = array( 'content-type', 'server', 'cf-ray', 'cf-mitigated', 'location', 'www-authenticate', 'retry-after' );
+	$out  = array();
+	foreach ( $keep as $name ) {
+		if ( empty( $headers[ $name ] ) ) {
+			continue;
+		}
+		$out[] = array(
+			'name'  => $name,
+			'value' => mb_substr( (string) $headers[ $name ], 0, 180 ),
+		);
+	}
+	return $out;
+}
+
+/**
+ * One sentence for the response this server just received.
+ *
+ * @param array $got Follow result.
+ * @return string
+ */
+function link_bench_refusal_reason( $got ) {
+	if ( ! empty( $got['loop'] ) ) {
+		return 'The address kept redirecting to a URL the checker had already requested.';
+	}
+	if ( ! empty( $got['transport'] ) ) {
+		$error = ! empty( $got['error'] ) ? $got['error'] : 'The host did not answer.';
+		return 'The host did not answer. ' . $error;
+	}
+	$code = (int) $got['code'];
+	if ( 404 === $code ) {
+		return 'The server answered 404. It has no page at the final address.';
+	}
+	if ( 410 === $code ) {
+		return 'The server answered 410. That page was removed on purpose.';
+	}
+	if ( 401 === $code ) {
+		return 'The server answered 401. It wants a login. The checker has no session.';
+	}
+	if ( 403 === $code ) {
+		return 'The server answered 403. It found the request and refused to send the page. If this address opens in your browser, the site is blocking this server.';
+	}
+	if ( 429 === $code ) {
+		return 'The server answered 429. It is limiting requests. The page may be fine a minute later.';
+	}
+	if ( $code >= 200 && $code < 400 && link_bench_bot_wall( $got ) ) {
+		return 'The server answered ' . $code . ', but the body is a challenge or almost empty. That is a block, not the article.';
+	}
+	if ( $code >= 200 && $code < 400 ) {
+		return 'The server answered ' . $code . ' and sent a page. The title and heading below are what came back.';
+	}
+	if ( $code >= 500 ) {
+		return 'The server answered ' . $code . '. The site failed this request.';
+	}
+	if ( $code >= 300 ) {
+		return 'The server answered ' . $code . ' and did not send a page.';
+	}
+	return 'The host did not answer.';
+}
+
+/**
+ * Fetch the stored URL and read identity plus the refusal.
+ *
+ * @param string $url Stored URL.
+ * @return array{code:int,final:string,why:string,title:string,description:string,site:string,heading:string,headers:array,excerpt:string}
+ */
+function link_bench_server_report( $url ) {
+	$got  = link_bench_follow( $url, 10 );
+	$body = isset( $got['body'] ) ? $got['body'] : '';
+	$meta = link_bench_page_meta( $body );
+	return array(
+		'code'        => (int) $got['code'],
+		'final'       => ! empty( $got['final'] ) ? $got['final'] : $url,
+		'why'         => link_bench_refusal_reason( $got ),
+		'title'       => $meta['title'],
+		'description' => $meta['description'],
+		'site'        => $meta['site'],
+		'heading'     => $meta['heading'],
+		'headers'     => link_bench_public_headers( isset( $got['headers'] ) ? $got['headers'] : array() ),
+		'excerpt'     => link_bench_excerpt_from_html( $body, 700 ),
+	);
 }
 
 /**
@@ -986,6 +1136,23 @@ function link_bench_ajax_preview() {
 	wp_send_json_success( $result );
 }
 add_action( 'wp_ajax_link_bench_preview', 'link_bench_ajax_preview' );
+
+/**
+ * What this server received for a stored URL.
+ */
+function link_bench_ajax_server() {
+	link_bench_ajax_guard();
+	if ( function_exists( 'set_time_limit' ) ) {
+		set_time_limit( 30 );
+	}
+	$id  = isset( $_POST['link_id'] ) ? (int) $_POST['link_id'] : 0;
+	$row = link_bench_get_link( $id );
+	if ( ! $row ) {
+		wp_send_json_error( array( 'message' => 'That row is gone.' ) );
+	}
+	wp_send_json_success( link_bench_server_report( $row->url ) );
+}
+add_action( 'wp_ajax_link_bench_server', 'link_bench_ajax_server' );
 
 /**
  * Find the longest parent that still loads.

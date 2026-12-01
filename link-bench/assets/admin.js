@@ -5,7 +5,7 @@
  * Created: 2026-11-30
  * Modified: 2026-11-30
  * Author: Doug Hesseltine
- * Version: 1.3.0
+ * Version: 1.7.0
  */
 (function () {
   "use strict";
@@ -255,6 +255,20 @@
     }, 700);
   }
 
+  function fillFromOriginal(box) {
+    var url = box.getAttribute("data-old-url") || "";
+    if (!url) {
+      return;
+    }
+    setActive(box);
+    var select = box.querySelector(".link-bench-site-post");
+    if (select) {
+      select.value = "0";
+    }
+    showFull(box, url);
+    probe(box);
+  }
+
   function openSearch(box) {
     setActive(box);
     var select = box.querySelector(".link-bench-engine");
@@ -265,6 +279,91 @@
     window.open(select.value + encodeURIComponent(query || ""), "_blank", "noopener");
   }
 
+  function showServerMode(modal, on) {
+    var server = modal.querySelector(".link-bench-modal-server");
+    var frame = modal.querySelector(".link-bench-modal-frame");
+    var note = modal.querySelector(".link-bench-modal-note");
+    if (server) {
+      server.hidden = !on;
+    }
+    if (frame) {
+      frame.hidden = on;
+      if (on) {
+        frame.src = "about:blank";
+      }
+    }
+    if (note) {
+      note.hidden = on;
+    }
+  }
+
+  function fillMeta(list, rows) {
+    list.textContent = "";
+    var any = false;
+    rows.forEach(function (row) {
+      if (!row.value) {
+        return;
+      }
+      any = true;
+      var wrap = document.createElement("div");
+      var term = document.createElement("dt");
+      var detail = document.createElement("dd");
+      term.textContent = row.label;
+      detail.textContent = row.value;
+      wrap.appendChild(term);
+      wrap.appendChild(detail);
+      list.appendChild(wrap);
+    });
+    if (!any) {
+      var empty = document.createElement("p");
+      empty.textContent = "This response had no title, description, site name, or heading.";
+      list.appendChild(empty);
+    }
+  }
+
+  function openServer(id) {
+    var modal = document.getElementById("link-bench-modal");
+    if (!modal || !id) {
+      return;
+    }
+    var status = modal.querySelector(".link-bench-modal-status");
+    var title = modal.querySelector(".link-bench-modal-title");
+    var excerpt = modal.querySelector(".link-bench-modal-excerpt");
+    var list = modal.querySelector(".lb-meta-list");
+    var headers = modal.querySelector(".lb-meta-headers");
+    var body = modal.querySelector(".lb-meta-body");
+    showServerMode(modal, true);
+    status.textContent = "Asking this server to open the stored URL.";
+    title.textContent = "";
+    excerpt.textContent = "";
+    list.textContent = "";
+    headers.textContent = "";
+    body.textContent = "";
+    modal.hidden = false;
+    post("link_bench_server", { link_id: id }).then(function (payload) {
+      if (!payload || !payload.success) {
+        status.textContent = payload && payload.data ? payload.data.message : "The check failed.";
+        return;
+      }
+      var data = payload.data;
+      status.textContent = data.why || "";
+      title.textContent = data.final || "";
+      fillMeta(list, [
+        { label: "Title", value: data.title || "" },
+        { label: "Description", value: data.description || "" },
+        { label: "Site name", value: data.site || "" },
+        { label: "Heading", value: data.heading || "" }
+      ]);
+      var lines = (data.headers || []).map(function (header) {
+        return header.name + ": " + header.value;
+      });
+      headers.textContent = lines.length ? lines.join("\n") : "None of the refusal headers were present.";
+      body.textContent = data.excerpt || "The body had no readable text.";
+    }).catch(function () {
+      status.textContent = "The check failed.";
+    });
+  }
+
   function openPreview(box) {
     var url = currentUrl(box);
     var modal = document.getElementById("link-bench-modal");
@@ -272,6 +371,7 @@
       return;
     }
     setActive(box);
+    showServerMode(modal, false);
     var status = modal.querySelector(".link-bench-modal-status");
     var title = modal.querySelector(".link-bench-modal-title");
     var excerpt = modal.querySelector(".link-bench-modal-excerpt");
@@ -527,12 +627,24 @@
     next();
   }
 
+  document.querySelectorAll(".lb-server").forEach(function (button) {
+    button.addEventListener("click", function () {
+      openServer(button.getAttribute("data-id"));
+    });
+  });
+
   document.querySelectorAll(".link-bench-tools").forEach(function (box) {
     showQuery(box);
     var search = box.querySelector(".link-bench-search");
     if (search) {
       search.addEventListener("click", function () {
         openSearch(box);
+      });
+    }
+    var fill = box.querySelector(".link-bench-fill");
+    if (fill) {
+      fill.addEventListener("click", function () {
+        fillFromOriginal(box);
       });
     }
     var preview = box.querySelector(".link-bench-preview");
@@ -629,4 +741,25 @@
   });
 
   queueParents();
+  watchCodeFilters();
+
+  function watchCodeFilters() {
+    var scroll = document.querySelector(".lb-filter-scroll");
+    var left = document.querySelector(".lb-filter-more-left");
+    var right = document.querySelector(".lb-filter-more-right");
+    if (!scroll || !left || !right) {
+      return;
+    }
+    function mark() {
+      var hiddenLeft = scroll.scrollLeft > 4;
+      var hiddenRight = scroll.scrollLeft + scroll.clientWidth < scroll.scrollWidth - 4;
+      left.hidden = !hiddenLeft;
+      right.hidden = !hiddenRight;
+      scroll.classList.toggle("has-more-left", hiddenLeft);
+      scroll.classList.toggle("has-more-right", hiddenRight);
+    }
+    scroll.addEventListener("scroll", mark);
+    window.addEventListener("resize", mark);
+    mark();
+  }
 })();

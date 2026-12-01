@@ -6,7 +6,7 @@
  * Created: 2026-11-30
  * Modified: 2026-11-30
  * Author: Doug Hesseltine
- * Version: 1.2.0
+ * Version: 1.9.2
  *
  * @package Link_Bench
  */
@@ -412,40 +412,233 @@ function link_bench_check_batch() {
  * @return int How many URLs were included.
  */
 function link_bench_notify() {
-	$rows = link_bench_unmailed_broken();
+	return link_bench_send_broken_mail( link_bench_unmailed_broken() );
+}
+
+/**
+ * Mail the broken-link report for the given rows.
+ *
+ * @param array $rows Broken rows.
+ * @return int Mailed count. 0 when there is nothing to send. -1 when mail fails.
+ */
+function link_bench_send_broken_mail( $rows ) {
 	if ( ! $rows ) {
 		return 0;
 	}
 	$to = sanitize_email( (string) get_option( 'admin_email' ) );
 	if ( ! is_email( $to ) ) {
-		return 0;
+		return -1;
 	}
 	$host  = (string) wp_parse_url( home_url( '/' ), PHP_URL_HOST );
-	$lines = array();
-	$lines[] = sprintf( 'Link Bench found broken links on %s.', $host ? $host : 'this site' );
-	$lines[] = '';
+	$host  = $host ? $host : 'this site';
 	$ids   = array();
-	$shown = 0;
+	$shown = array();
 	foreach ( $rows as $row ) {
 		$ids[] = (int) $row->id;
-		if ( $shown >= 40 ) {
-			continue;
+		if ( count( $shown ) < 40 ) {
+			$shown[] = $row;
 		}
-		$lines[] = $row->url;
-		$lines[] = $row->detail;
-		$lines[] = '';
-		$shown++;
 	}
-	$extra = count( $rows ) - $shown;
-	if ( $extra > 0 ) {
-		$lines[] = sprintf( '%d more are on the Link Bench screen.', $extra );
-		$lines[] = '';
-	}
-	$lines[] = 'Open wp-admin, then Tools, then Link Bench.';
-	$sent = wp_mail( $to, sprintf( 'Link Bench: broken links on %s', $host ? $host : 'this site' ), implode( "\n", $lines ) );
+	$extra   = count( $rows ) - count( $shown );
+	$screen  = admin_url( 'tools.php?page=link-bench' );
+	$mail    = link_bench_broken_mail( $shown, $host, $extra, $screen );
+	$count   = count( $rows );
+	$subject = sprintf(
+		'Link Bench: %1$d broken %2$s on %3$s',
+		$count,
+		1 === $count ? 'link' : 'links',
+		$host
+	);
+	link_bench_mail_alt_store( $mail['plain'] );
+	add_filter( 'wp_mail_content_type', 'link_bench_mail_html_type' );
+	add_action( 'phpmailer_init', 'link_bench_mail_alt' );
+	$sent = wp_mail( $to, $subject, $mail['html'] );
+	remove_filter( 'wp_mail_content_type', 'link_bench_mail_html_type' );
+	remove_action( 'phpmailer_init', 'link_bench_mail_alt' );
+	link_bench_mail_alt_store( '' );
 	if ( ! $sent ) {
-		return 0;
+		return -1;
 	}
 	link_bench_mark_mailed( $ids );
-	return count( $ids );
+	return $count;
+}
+
+/**
+ * HTML content type for the broken-link mail only.
+ *
+ * @return string
+ */
+function link_bench_mail_html_type() {
+	return 'text/html';
+}
+
+/**
+ * Hold the plain-text part for the message being sent.
+ *
+ * @param string|null $set Replacement text, or null to read.
+ * @return string
+ */
+function link_bench_mail_alt_store( $set = null ) {
+	static $alt = '';
+	if ( null !== $set ) {
+		$alt = (string) $set;
+	}
+	return $alt;
+}
+
+/**
+ * Attach the plain-text part so clients that skip HTML still have the list.
+ *
+ * @param PHPMailer\PHPMailer\PHPMailer $phpmailer Mailer.
+ */
+function link_bench_mail_alt( $phpmailer ) {
+	$alt = link_bench_mail_alt_store();
+	if ( '' !== $alt ) {
+		$phpmailer->AltBody = $alt;
+	}
+}
+
+/**
+ * HTML and plain copies of the broken-link mail.
+ *
+ * @param array  $rows   Rows to show. At most 40.
+ * @param string $host   Site host.
+ * @param int    $extra  Broken rows left off this mail.
+ * @param string $screen Link Bench admin URL.
+ * @return array{html:string,plain:string}
+ */
+function link_bench_broken_mail( $rows, $host, $extra, $screen ) {
+	$ids = array();
+	foreach ( $rows as $row ) {
+		$ids[] = (int) $row->id;
+	}
+	$places = link_bench_places_for( $ids );
+	$count  = count( $rows ) + (int) $extra;
+	$intro  = sprintf(
+		'Link Bench checked %1$s. %2$s failed.',
+		$host,
+		sprintf( 1 === $count ? '%d address' : '%d addresses', $count )
+	);
+
+	$html  = '<!DOCTYPE html><html><body style="margin:0;padding:0;background:#f6f3ef;">';
+	$html .= '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f6f3ef;"><tr><td align="center" style="padding:24px 12px;">';
+	$html .= '<table role="presentation" width="640" cellpadding="0" cellspacing="0" style="width:640px;max-width:640px;background:#ffffff;border-radius:12px;">';
+	$html .= '<tr><td style="background:#3c5460;padding:22px 24px 18px;font-family:Arial,Helvetica,sans-serif;">';
+	$html .= '<div style="font-size:12px;font-weight:700;letter-spacing:0.08em;color:#fc8400;">LINK BENCH</div>';
+	$html .= '<div style="font-size:28px;line-height:1.2;font-weight:700;color:#ffffff;margin-top:6px;">' . esc_html( sprintf( 1 === $count ? '%d broken link' : '%d broken links', $count ) ) . '</div>';
+	$html .= '<div style="font-size:15px;color:#d7e0e6;margin-top:4px;">' . esc_html( $host ) . '</div>';
+	$html .= '</td></tr>';
+	$html .= '<tr><td style="height:5px;background:#fc8400;font-size:0;line-height:0;">&nbsp;</td></tr>';
+	$html .= '<tr><td style="padding:18px 24px 8px;font-family:Arial,Helvetica,sans-serif;font-size:16px;line-height:1.45;color:#3c5460;">' . esc_html( $intro ) . ' Under each address: the code, the page it sits on, and the time of the check.</td></tr>';
+
+	$plain   = array();
+	$plain[] = sprintf( 1 === $count ? '%d broken link on %s' : '%d broken links on %s', $count, $host );
+	$plain[] = $intro;
+	$plain[] = '';
+
+	foreach ( $rows as $row ) {
+		$code  = (int) $row->http_code;
+		$badge = $code > 0 ? 'HTTP ' . $code : 'No answer';
+		$when  = '';
+		if ( ! empty( $row->checked_at ) ) {
+			$when = wp_date( 'M j, Y g:i a', strtotime( $row->checked_at . ' UTC' ) );
+		}
+		$list = isset( $places[ (int) $row->id ] ) ? $places[ (int) $row->id ] : array();
+		$where_html  = link_bench_mail_places_html( $list );
+		$where_plain = link_bench_mail_places_plain( $list );
+
+		$html .= '<tr><td style="padding:8px 24px;font-family:Arial,Helvetica,sans-serif;">';
+		$html .= '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #d9e0e6;border-left:6px solid #c4382a;border-radius:10px;"><tr><td style="padding:12px 14px;">';
+		$html .= '<div style="font-size:12px;font-weight:700;letter-spacing:0.04em;color:#c4382a;">' . esc_html( $badge ) . '</div>';
+		$html .= '<a href="' . esc_url( $row->url ) . '" style="color:#3c5460;font-size:16px;font-weight:700;text-decoration:none;">' . esc_html( $row->url ) . '</a>';
+		if ( $row->detail ) {
+			$html .= '<div style="margin-top:6px;font-size:14px;line-height:1.4;color:#3c5460;">' . esc_html( $row->detail ) . '</div>';
+		}
+		$html .= '<div style="margin-top:8px;font-size:13px;line-height:1.4;color:#5c6e7c;">' . $where_html . '</div>';
+		if ( $when ) {
+			$html .= '<div style="margin-top:2px;font-size:13px;color:#5c6e7c;">Checked ' . esc_html( $when ) . '</div>';
+		}
+		$html .= '</td></tr></table></td></tr>';
+
+		$plain[] = $badge;
+		$plain[] = $row->url;
+		if ( $row->detail ) {
+			$plain[] = $row->detail;
+		}
+		$plain[] = $where_plain;
+		if ( $when ) {
+			$plain[] = 'Checked ' . $when;
+		}
+		$plain[] = '';
+	}
+
+	if ( $extra > 0 ) {
+		$more = sprintf( 'This mail lists 40. Open Link Bench for the other %d.', (int) $extra );
+		$html .= '<tr><td style="padding:8px 24px 0;font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#3c5460;">' . esc_html( $more ) . '</td></tr>';
+		$plain[] = $more;
+		$plain[] = '';
+	}
+
+	$html .= '<tr><td style="padding:18px 24px 24px;font-family:Arial,Helvetica,sans-serif;">';
+	$html .= '<a href="' . esc_url( $screen ) . '" style="display:inline-block;background:#fc8400;color:#1c2830;font-size:15px;font-weight:700;text-decoration:none;padding:12px 18px;border-radius:8px;">Open Link Bench</a>';
+	$html .= '</td></tr></table></td></tr></table></body></html>';
+
+	$plain[] = 'Open Link Bench: ' . $screen;
+
+	return array(
+		'html'  => $html,
+		'plain' => implode( "\n", $plain ),
+	);
+}
+
+/**
+ * Where a broken URL appears, as HTML.
+ *
+ * @param array $places Place rows.
+ * @return string
+ */
+function link_bench_mail_places_html( $places ) {
+	if ( ! $places ) {
+		return 'This address is gone from the posts and menus.';
+	}
+	$bits  = array();
+	$shown = array_slice( $places, 0, 4 );
+	foreach ( $shown as $place ) {
+		$label = $place->source_label ? $place->source_label : ( '#' . (int) $place->source_id );
+		$url   = function_exists( 'link_bench_place_edit_url' ) ? link_bench_place_edit_url( $place ) : '';
+		if ( $url ) {
+			$bits[] = '<a href="' . esc_url( $url ) . '" style="color:#3c5460;">' . esc_html( $label ) . '</a>';
+		} else {
+			$bits[] = esc_html( $label );
+		}
+	}
+	$text = 'Found on ' . implode( ', ', $bits );
+	$more = count( $places ) - count( $shown );
+	if ( $more > 0 ) {
+		$text .= sprintf( ' and %d more', $more );
+	}
+	return $text;
+}
+
+/**
+ * Where a broken URL appears, as plain text.
+ *
+ * @param array $places Place rows.
+ * @return string
+ */
+function link_bench_mail_places_plain( $places ) {
+	if ( ! $places ) {
+		return 'This address is gone from the posts and menus.';
+	}
+	$bits  = array();
+	$shown = array_slice( $places, 0, 4 );
+	foreach ( $shown as $place ) {
+		$bits[] = $place->source_label ? $place->source_label : ( '#' . (int) $place->source_id );
+	}
+	$text = 'Found on ' . implode( ', ', $bits );
+	$more = count( $places ) - count( $shown );
+	if ( $more > 0 ) {
+		$text .= sprintf( ' and %d more', $more );
+	}
+	return $text;
 }

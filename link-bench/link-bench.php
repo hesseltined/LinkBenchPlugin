@@ -9,16 +9,17 @@
  * Created: 2026-11-30
  * Modified: 2026-11-30
  * Author: Doug Hesseltine
- * Version: 1.4.0
+ * Version: 1.10.0
  *
  * Plugin Name: Link Bench
  * Description: Checks links in published posts, pages, and menus on this server. A 403 stays inconclusive. You preview and replace one URL at a time.
- * Version: 1.4.0
+ * Version: 1.10.0
  * Requires at least: 6.0
  * Requires PHP: 7.4
  * Author: Doug Hesseltine
  * License: GPL-2.0-or-later
  * License URI: https://www.gnu.org/licenses/gpl-2.0.html
+ * Update URI: https://www.technologist.services/link-bench-update/link-bench.json
  * Text Domain: link-bench
  *
  * @package Link_Bench
@@ -28,8 +29,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'LINK_BENCH_VERSION', '1.4.0' );
-define( 'LINK_BENCH_DB_VERSION', '3' );
+define( 'LINK_BENCH_VERSION', '1.10.0' );
+define( 'LINK_BENCH_UPDATE_URL', 'https://www.technologist.services/link-bench-update/link-bench.json' );
+define( 'LINK_BENCH_DB_VERSION', '4' );
 define( 'LINK_BENCH_FILE', __FILE__ );
 define( 'LINK_BENCH_DIR', plugin_dir_path( __FILE__ ) );
 define( 'LINK_BENCH_BATCH', 15 );
@@ -39,6 +41,7 @@ require_once LINK_BENCH_DIR . 'includes/discover.php';
 require_once LINK_BENCH_DIR . 'includes/check.php';
 require_once LINK_BENCH_DIR . 'includes/repair.php';
 require_once LINK_BENCH_DIR . 'includes/admin.php';
+require_once LINK_BENCH_DIR . 'includes/update.php';
 
 /**
  * Create tables and schedule the hourly batch.

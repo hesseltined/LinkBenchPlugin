@@ -6,7 +6,7 @@
  * Created: 2026-11-30
  * Modified: 2026-11-30
  * Author: Doug Hesseltine
- * Version: 1.0.0
+ * Version: 1.8.0
  *
  * @package Link_Bench
  */
@@ -17,6 +17,7 @@ if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
 
 global $wpdb;
 
+$wpdb->query( "DROP TABLE IF EXISTS {$wpdb->prefix}link_bench_log" );
 $wpdb->query( "DROP TABLE IF EXISTS {$wpdb->prefix}link_bench_places" );
 $wpdb->query( "DROP TABLE IF EXISTS {$wpdb->prefix}link_bench_links" );
 
